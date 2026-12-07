@@ -146,19 +146,21 @@ class JumpState:
                     raise ValueError("cs_jump last_rows: distinct near-frame tokens with one last_bias each")
                 self._last_bias = torch.tensor([bias[i] for i in order], dtype=torch.float32)
         self.record_recv = bool(cfg.get("record_recv", False))
-        # Unified domain-agnostic dynamic selection (2026-12-07): select_rule in ("change", "attn", "change_plus")
+        # Unified domain-agnostic dynamic selection (2026-12-07):
+        # select_rule in ("change", "attn", "change_plus", "role_split", "uniform_all")
         self.select_rule = cfg.get("select_rule")
-        if self.select_rule is not None and self.select_rule not in ("change", "attn", "change_plus"):
+        if self.select_rule is not None and self.select_rule not in ("change", "attn", "change_plus", "role_split", "uniform_all"):
             raise ValueError(f"cs_jump: unknown select_rule {self.select_rule!r}")
         self.keep_ratio = float(cfg.get("keep_ratio", 0.2))
         self.reweight_lam = float(cfg.get("reweight_lam", 0.0))
         self.reweight_mode = str(cfg.get("reweight_mode", "ht"))
-        if self.reweight_mode not in ("ht", "mc", "steer"):
+        if self.reweight_mode not in ("ht", "geomass_ht", "mc", "steer"):
             raise ValueError(f"cs_jump: unknown reweight_mode {self.reweight_mode!r}")
         self.mc_cap_extra = float(cfg.get("mc_cap_extra", 1.5))
         self.steer_clamp = float(cfg.get("steer_clamp", 20.0))
         self.camera_balanced = bool(cfg.get("camera_balanced", False))
         self.near_only = bool(cfg.get("near_only", False))
+        self.far_gamma = float(cfg.get("far_gamma", 0.5))
         self.ht_denom = cfg.get("ht_denom")  # optional denominator for HT log(ht_denom / k); default n_tok
         self.nms_decay = float(cfg.get("nms_decay", 0.5))
         self.attn_alpha = float(cfg.get("attn_alpha", 0.0))
@@ -194,9 +196,39 @@ class JumpState:
             take[i] += 1
         return take
 
+    @staticmethod
+    def _fps_grid(h: int, w: int, k: int, anchors: tuple[tuple[int, int], ...] = ()) -> list[tuple[int, int]]:
+        if k <= 0:
+            return []
+        pts = [(r, c) for r in range(h) for c in range(w)]
+        if k >= len(pts):
+            return pts
+        cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+        chosen: list[tuple[int, int]] = []
+        for a in anchors:
+            if 0 <= a[0] < h and 0 <= a[1] < w and a not in chosen:
+                chosen.append(a)
+                if len(chosen) == k:
+                    return chosen
+        if not chosen:
+            chosen.append(min(pts, key=lambda p: ((p[0] - cy) ** 2 + (p[1] - cx) ** 2, p[0], p[1])))
+        chosen_set = set(chosen)
+        while len(chosen) < k:
+            best = max(
+                (p for p in pts if p not in chosen_set),
+                key=lambda p: (
+                    min((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 for q in chosen),
+                    -((p[0] - cy) ** 2 + (p[1] - cx) ** 2),
+                    -p[0], -p[1],
+                ),
+            )
+            chosen.append(best)
+            chosen_set.add(best)
+        return chosen
+
     def set_dynamic_selection(self, scores: torch.Tensor, av_by_layer: dict | None = None,
                               av_full: dict | None = None) -> None:
-        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set HT / mc / exact FastWAM steer bias."""
+        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set HT / GeoMass-HT / mc / steer bias."""
         n_tok = self.n_frames * self.gh * self.gw
         per = self.gh * self.gw
         vw = self.gw // 2
@@ -204,7 +236,54 @@ class JumpState:
         if int(sc.numel()) != n_tok:
             raise ValueError(f"set_dynamic_selection: got {int(sc.numel())} scores, expected {n_tok}")
         k = max(1, min(n_tok, int(round(n_tok * self.keep_ratio))))
-        if self.select_rule == "change_plus" and av_by_layer and self.score_layer in av_by_layer:
+        role_meta = None
+        if self.select_rule in ("role_split", "uniform_all"):
+            # GeoMass unified camera-role selection (50/50 camera budget):
+            # - 3rd-person (static): temporal-discounted foreground change (role_split) or FPS (uniform_all)
+            # - Wrist (ego-motion): deterministic max-min FPS anchored at DreamZero fingertips (4,1),(4,2) -> 46,47
+            k_3rd = (k + 1) // 2
+            k_wr = k - k_3rd
+            cam_per = self.gh * vw
+            tips = ((self.gh - 1, 1), (self.gh - 1, 2)) if vw >= 5 else ((self.gh - 1, 1),)
+            if self.select_rule == "role_split":
+                f_list = [0] if (self.near_only or self.far_gamma <= 0.0) else list(range(self.n_frames))
+                cand = []
+                cand_sc = []
+                for f in f_list:
+                    w_f = 1.0 if f == 0 else (self.far_gamma ** f)
+                    for r in range(self.gh):
+                        for c in range(vw):
+                            j = f * per + r * self.gw + c
+                            cand.append(j)
+                            cand_sc.append(float(sc[j]) * w_f)
+                cand_t = torch.tensor(cand, dtype=torch.long)
+                top_l = torch.topk(torch.tensor(cand_sc, dtype=torch.float32), min(k_3rd, len(cand))).indices
+                idx_3rd = cand_t[top_l].tolist()
+            else:
+                pts_3rd = self._fps_grid(self.gh, vw, min(k_3rd, cam_per), anchors=())
+                idx_3rd = [r * self.gw + c for (r, c) in pts_3rd]
+                if k_3rd > cam_per and self.n_frames > 1:
+                    idx_3rd += [per + r * self.gw + c for (r, c) in self._fps_grid(self.gh, vw, min(k_3rd - cam_per, cam_per), anchors=())]
+            n_wr_near = min(k_wr, cam_per)
+            pts_wr = self._fps_grid(self.gh, vw, n_wr_near, anchors=tips)
+            idx_wr = [r * self.gw + (vw + c) for (r, c) in pts_wr]
+            tip_set = {r * self.gw + (vw + c) for (r, c) in tips[:n_wr_near]}
+            sampled_wr = {j for j in idx_wr if j not in tip_set}
+            if k_wr > cam_per and self.n_frames > 1:
+                extra_wr = [per + r * self.gw + (vw + c) for (r, c) in self._fps_grid(self.gh, vw, min(k_wr - cam_per, cam_per), anchors=tips)]
+                idx_wr += extra_wr
+                sampled_wr.update(extra_wr)
+            idx = torch.tensor(sorted(set(idx_3rd + idx_wr)), dtype=torch.long)
+            n_3rd_near = sum(1 for j in idx_3rd if j < per)
+            n_3rd_far = len(idx_3rd) - n_3rd_near
+            role_meta = {
+                "wr_per": cam_per,
+                "n_tips": len(tip_set),
+                "n_3rd_near": n_3rd_near,
+                "n_3rd_far": n_3rd_far,
+                "sampled_wr": sampled_wr,
+            }
+        elif self.select_rule == "change_plus" and av_by_layer and self.score_layer in av_by_layer:
             p_ref = av_by_layer[self.score_layer].detach().float().reshape(-1).cpu()
             comb = sc * (p_ref.clamp_min(1e-8) ** self.attn_alpha) if self.attn_alpha != 0.0 else sc.clone()
             f_weights = [float(p_ref[f * per:(f + 1) * per].sum()) for f in range(self.n_frames)]
@@ -295,6 +374,26 @@ class JumpState:
             self._last_bias_act_by_layer = b_map
             self._last_bias_act = None
             self._last_bias_vid = None
+        elif self.reweight_mode == "geomass_ht" and self.reweight_lam != 0.0 and role_meta is not None:
+            # Exact §3.3.2 GeoMass analytical HT bias:
+            # sampled wrist gets log(F_fut) + log(N_w_pool / n_w_sampled);
+            # deterministic fingertips get log(F_fut); deterministic 3rd-person gets log(F_eff_3rd).
+            lg_f = math.log(float(self.n_frames))
+            n_wr_s = len(role_meta["sampled_wr"])
+            n_wr_pool = max(1, role_meta["wr_per"] - role_meta["n_tips"])
+            lg_w = math.log(n_wr_pool / float(max(1, n_wr_s))) if n_wr_s > 0 else 0.0
+            f_eff_3rd = float(self.n_frames) / (1.0 + role_meta["n_3rd_far"] / float(max(1, role_meta["n_3rd_near"])))
+            lg_3rd = math.log(max(1.0, f_eff_3rd))
+            b = torch.zeros((int(idx.numel()),), dtype=torch.float32)
+            for ii, jj in enumerate(idx.tolist()):
+                if jj in role_meta["sampled_wr"]:
+                    b[ii] = self.reweight_lam * (lg_f + lg_w)
+                elif (jj % per) % self.gw >= vw:
+                    b[ii] = self.reweight_lam * lg_f
+                else:
+                    b[ii] = self.reweight_lam * lg_3rd
+            self._last_bias_act = b
+            self._last_bias_vid = b.clone() if self.reweight_target == "both" else None
         elif self.reweight_lam != 0.0:
             denom = float(self.ht_denom) if self.ht_denom is not None else float(n_tok)
             b = torch.full((int(idx.numel()),), self.reweight_lam * math.log(max(denom, float(idx.numel())) / int(idx.numel())), dtype=torch.float32)

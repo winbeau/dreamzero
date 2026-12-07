@@ -1561,7 +1561,7 @@ class WANPolicyHead(ActionHead):
                 if jst is not None and jst.mode == "pure" and jst.select_rule is not None and index == jst.warmup - 1:
                     if av_full is not None and av_layers is None:
                         av_layers = {l_i: p_l.mean(dim=0).sum(dim=0) for l_i, p_l in av_full.items()}
-                    if jst.select_rule in ("change", "change_plus"):
+                    if jst.select_rule in ("change", "change_plus", "role_split", "uniform_all"):
                         x0_tok = cs_generality.tokens(
                             noisy_input.float() - float(sample_scheduler.sigmas[index]) * flow_pred.transpose(1, 2).float()
                         )
