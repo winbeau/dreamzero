@@ -99,7 +99,7 @@ class JumpState:
     (steps that also run the DiT on ``last``, as the last step: its tokens and the action take the model's velocity, the rest stays
     on the draft); ``record_draft`` (the near frame's draft and current-frame tokens are logged)."""
 
-    MODES, ANCHORS = ("jump", "r"), ("near", "dense")
+    MODES, ANCHORS = ("jump", "r", "pure"), ("near", "dense")
 
     def __init__(self, cfg: dict, n_frames: int, gh: int, gw: int):
         self.cfg, self.n_frames, self.gh, self.gw = cfg, n_frames, gh, gw
@@ -108,25 +108,54 @@ class JumpState:
         if self.mode not in self.MODES or self.anchor not in self.ANCHORS:
             raise ValueError(f"cs_jump: mode {self.mode!r} / anchor {self.anchor!r} not in {self.MODES} / {self.ANCHORS}")
         self.extra = sorted({int(x) for x in cfg.get("extra", ())})
-        self.native = self.mode == "r"
+        self.native = self.mode in ("r", "pure")
+        self.warmup = int(cfg.get("warmup", 1))
         self.s1 = strat_set(int(cfg.get("s1", 40)), n_frames, gh, gw, int(cfg.get("seed", 1234)), frames=(0,))
         self.last = strat_set(int(cfg.get("last", per // 2)), n_frames, gh, gw, int(cfg.get("seed", 1234)) + 1, frames=(0,))
         # chain2-curves (2026-11-10): the last step's near-frame set and per-key bias given explicitly (the adapter builds them from
         # the call's body mask); ``record_recv``: the attention every read key receives on the last step (sink finding)
+        # reweight-pure / GeoMass (2026-12-07): optional split action/video biases (last_bias_act [n], last_bias_vid [n] or [n, n])
         self._last_bias = None
+        self._last_bias_act = None
+        self._last_bias_vid = None
         if cfg.get("last_rows") is not None:
             rows = [int(x) for x in cfg["last_rows"]]
-            bias = [float(x) for x in cfg.get("last_bias") or ()]
-            if not rows or len(set(rows)) != len(rows) or min(rows) < 0 or max(rows) >= per or len(bias) != len(rows):
-                raise ValueError("cs_jump last_rows: distinct near-frame tokens with one last_bias each")
+            if not rows or len(set(rows)) != len(rows) or min(rows) < 0 or max(rows) >= per:
+                raise ValueError("cs_jump last_rows: distinct near-frame tokens required")
             order = sorted(range(len(rows)), key=lambda i: rows[i])
             self.last = torch.tensor([rows[i] for i in order], dtype=torch.long)
-            self._last_bias = torch.tensor([bias[i] for i in order], dtype=torch.float32)
+            if "last_bias_act" in cfg or "last_bias_vid" in cfg:
+                ba = cfg.get("last_bias_act")
+                bv = cfg.get("last_bias_vid")
+                if ba is not None:
+                    if len(ba) != len(rows):
+                        raise ValueError("cs_jump last_bias_act length mismatch")
+                    self._last_bias_act = torch.tensor([float(ba[i]) for i in order], dtype=torch.float32)
+                if bv is not None:
+                    bv_t = torch.as_tensor(bv, dtype=torch.float32)
+                    ord_t = torch.tensor(order, dtype=torch.long)
+                    if bv_t.ndim == 1 and int(bv_t.shape[0]) == len(rows):
+                        self._last_bias_vid = bv_t[ord_t]
+                    elif bv_t.ndim == 2 and tuple(bv_t.shape) == (len(rows), len(rows)):
+                        self._last_bias_vid = bv_t[ord_t][:, ord_t]
+                    else:
+                        raise ValueError(f"cs_jump last_bias_vid bad shape {tuple(bv_t.shape)} for n={len(rows)}")
+            else:
+                bias = [float(x) for x in cfg.get("last_bias") or ()]
+                if len(bias) != len(rows):
+                    raise ValueError("cs_jump last_rows: distinct near-frame tokens with one last_bias each")
+                self._last_bias = torch.tensor([bias[i] for i in order], dtype=torch.float32)
         self.record_recv = bool(cfg.get("record_recv", False))
         self.draft = None
         self.act = None
         self.runs: list = []
         self.rec: dict = {}
+
+    def bias_pair(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return (bias_act [n] | None, bias_vid [n] or [n, n] | None) for GeoMass split-stream mode."""
+        ba = None if self._last_bias_act is None else self._last_bias_act.clone()
+        bv = None if self._last_bias_vid is None else self._last_bias_vid.clone()
+        return ba, bv
 
     def last_bias(self) -> torch.Tensor:
         if self._last_bias is not None:

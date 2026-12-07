@@ -1404,7 +1404,9 @@ class WANPolicyHead(ActionHead):
             preds = []
             for pi, prompt_emb in enumerate(prompt_embs):
                 cs = None
-                if sel is not None:
+                if isinstance(sel, dict):
+                    cs = {**sel, "grid": (cs_gh * cs_gw, cs_gw, cs_gw // 2)}
+                elif sel is not None:
                     cs = {"idx": sel[0], "bias": sel[1], "record": sel[2] if pi == 0 else None, "layers": sel[3] if len(sel) > 3 else (),
                           "grid": (cs_gh * cs_gw, cs_gw, cs_gw // 2), "recv": bool(sel[4]) if len(sel) > 4 and pi == 0 else False}
                 self.model.set_cs_select(cs)
@@ -1468,9 +1470,10 @@ class WANPolicyHead(ActionHead):
 
             # dz-cause R: the native schedule, but the last step reads only the near-frame set ``last`` (key + log(N / n)); its
             # tokens and the action take the model's velocity, every other video token keeps the last prediction (native reuse)
-            r_last = jst is not None and jst.native and index == n_steps_cs - 1
+            r_last = jst is not None and jst.mode == "r" and index == n_steps_cs - 1
             # check if we need to run the DIT step
             should_run_model = False if r_last else self.should_run_model(index, current_timestep, prev_predictions)
+            pure_step = jst is not None and jst.mode == "pure" and should_run_model and index >= jst.warmup
             if r_last:
                 assert len(prev_predictions) > 0, "the R arm's last step needs a previous prediction"
                 rec_r = {} if jst.record_recv else None  # chain2-curves: the attention each read key receives (sink finding)
@@ -1485,6 +1488,23 @@ class WANPolicyHead(ActionHead):
                 m_last = cs_generality.pixel_mask(jst.last, noisy_input)
                 flow_pred = torch.where(m_last, fv_m.to(prev_v.dtype), prev_v).transpose(1, 2)
                 flow_pred_cond_action = act_p
+            elif pure_step:
+                # GeoMass pure spatial sparsity on DreamZero: every native DiT step >= warmup reads S with split Action / Video biases.
+                dit_compute_steps += 1
+                ba, bv = jst.bias_pair()
+                fv_m, act_p = cs_run(noisy_input, noisy_input_action, timestep, timestep_action,
+                                     {"idx": jst.last, "bias_act": ba, "bias_vid": bv})
+                jst.runs.append([int(index), int(jst.last.numel())])
+                if prev_predictions:
+                    prev_v = prev_predictions[-1][1].transpose(1, 2)
+                    m_last = cs_generality.pixel_mask(jst.last, noisy_input)
+                    flow_pred = torch.where(m_last, fv_m.to(prev_v.dtype), prev_v).transpose(1, 2)
+                else:
+                    flow_pred = fv_m.transpose(1, 2)
+                flow_pred_cond_action = act_p
+                prev_predictions.append((current_timestep, flow_pred, flow_pred_cond_action))
+                if len(prev_predictions) > 2:
+                    prev_predictions.pop(0)
             elif should_run_model:
                 if jst is not None:  # R: the native steps, every block video key
                     jst.runs.append([int(index), int(n_fr * cs_gh * cs_gw)])

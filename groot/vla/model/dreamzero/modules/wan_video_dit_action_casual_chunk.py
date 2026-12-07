@@ -1268,6 +1268,29 @@ class CausalWanSelfAttention(nn.Module):
         n = int(idx.numel())
         keys = torch.cat([new_k[:, :hist], new_k[:, hist + idx], k_act], dim=1)
         vals = torch.cat([new_v[:, :hist], new_v[:, hist + idx], v_act], dim=1)
+        if "bias_act" in cs or "bias_vid" in cs:
+            # GeoMass (2026-12-07): independent Action 1D bias and Video 1D / 2D (noself) bias.
+            n_keys = int(keys.shape[1])
+            ba, bv = cs.get("bias_act"), cs.get("bias_vid")
+            amask = vmask = None
+            if ba is not None and n:
+                ba_t = ba.to(device=q_act.device, dtype=torch.float32)
+                if bool((ba_t != 0).any()):
+                    amask = torch.zeros((1, 1, 1, n_keys), device=q_act.device, dtype=q_act.dtype)
+                    amask[0, 0, 0, hist:hist + n] = ba_t.to(q_act.dtype)
+            if bv is not None and n:
+                bv_t = bv.to(device=q_vid.device, dtype=torch.float32)
+                if bool((bv_t != 0).any()):
+                    if bv_t.ndim == 2:
+                        vmask = torch.zeros((1, 1, int(q_vid.shape[1]), n_keys), device=q_vid.device, dtype=q_vid.dtype)
+                        vmask[0, 0, idx, hist:hist + n] = bv_t.to(q_vid.dtype)
+                    else:
+                        vmask = torch.zeros((1, 1, 1, n_keys), device=q_vid.device, dtype=q_vid.dtype)
+                        vmask[0, 0, 0, hist:hist + n] = bv_t.to(q_vid.dtype)
+            kv_k, kv_v = keys.transpose(1, 2), vals.transpose(1, 2)
+            out_v = torch.nn.functional.scaled_dot_product_attention(q_vid.transpose(1, 2), kv_k, kv_v, attn_mask=vmask)
+            out_a = torch.nn.functional.scaled_dot_product_attention(q_act.transpose(1, 2), kv_k, kv_v, attn_mask=amask)
+            return torch.cat([out_v, out_a], dim=2).transpose(1, 2)
         q = torch.cat([q_vid, q_act], dim=1)
         mask = torch.zeros(int(keys.shape[1]), device=q.device, dtype=torch.float32)
         if cs.get("bias") is not None and n:
