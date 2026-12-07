@@ -1495,6 +1495,8 @@ class WANPolicyHead(ActionHead):
                 cs_dict = {"idx": jst.last, "bias_act": ba, "bias_vid": bv}
                 if jst._last_bias_act_by_layer is not None:
                     cs_dict["bias_act_by_layer"] = jst._last_bias_act_by_layer
+                if jst._last_bias_act_steer is not None:
+                    cs_dict["bias_act_steer"] = jst._last_bias_act_steer
                 fv_m, act_p = cs_run(noisy_input, noisy_input_action, timestep, timestep_action, cs_dict)
                 jst.runs.append([int(index), int(jst.last.numel())])
                 if prev_predictions:
@@ -1515,12 +1517,19 @@ class WANPolicyHead(ActionHead):
                     y = self.ys[:, :, self.current_start_frame : self.current_start_frame + self.num_frame_per_block]
                 else:
                     y = self.ys[:, :, -self.num_frame_per_block:]
+                need_steer = (
+                    jst is not None and jst.mode == "pure" and index == jst.warmup - 1
+                    and jst.reweight_mode == "steer" and jst.reweight_lam != 0.0
+                )
                 need_av = (
                     jst is not None and jst.mode == "pure" and index == jst.warmup - 1
                     and (jst.select_rule in ("attn", "change_plus") or (jst.reweight_mode == "mc" and jst.reweight_lam != 0.0))
                 )
-                av_layers = {} if need_av else None
-                if av_layers is not None:
+                av_full = {} if need_steer else None
+                av_layers = {} if (need_av and not need_steer) else None
+                if av_full is not None:
+                    self.model.set_cs_select({"idx": None, "record_av_full": av_full, "layers": "all"})
+                elif av_layers is not None:
                     want_layers = "all" if (jst.reweight_mode == "mc" and jst.reweight_lam != 0.0) else (jst.score_layer,)
                     self.model.set_cs_select({"idx": None, "record_av_layers": av_layers, "layers": want_layers})
                 try:
@@ -1543,13 +1552,15 @@ class WANPolicyHead(ActionHead):
                         ),
                     )
                 finally:
-                    if av_layers is not None:
+                    if av_full is not None or av_layers is not None:
                         self.model.set_cs_select(None)
                 flow_pred_cond, flow_pred_cond_action = predictions[0]
                 flow_pred_uncond, flow_pred_uncond_action = predictions[1]
 
                 flow_pred = flow_pred_uncond + self.cfg_scale * (flow_pred_cond - flow_pred_uncond)
                 if jst is not None and jst.mode == "pure" and jst.select_rule is not None and index == jst.warmup - 1:
+                    if av_full is not None and av_layers is None:
+                        av_layers = {l_i: p_l.mean(dim=0).sum(dim=0) for l_i, p_l in av_full.items()}
                     if jst.select_rule in ("change", "change_plus"):
                         x0_tok = cs_generality.tokens(
                             noisy_input.float() - float(sample_scheduler.sigmas[index]) * flow_pred.transpose(1, 2).float()
@@ -1557,11 +1568,11 @@ class WANPolicyHead(ActionHead):
                         z0_tok = cs_generality.tokens(z0_lat)
                         if z0_tok.shape[0] < x0_tok.shape[0]:
                             z0_tok = z0_tok.repeat(n_fr, 1)
-                        jst.set_dynamic_selection((x0_tok - z0_tok).norm(dim=-1), av_by_layer=av_layers)
+                        jst.set_dynamic_selection((x0_tok - z0_tok).norm(dim=-1), av_by_layer=av_layers, av_full=av_full)
                     elif jst.select_rule == "attn":
                         if not av_layers or jst.score_layer not in av_layers:
                             raise RuntimeError(f"cs_jump attn select_rule: layer {jst.score_layer} did not record av")
-                        jst.set_dynamic_selection(av_layers[jst.score_layer], av_by_layer=av_layers)
+                        jst.set_dynamic_selection(av_layers[jst.score_layer], av_by_layer=av_layers, av_full=av_full)
                 prev_predictions.append((current_timestep, flow_pred, flow_pred_cond_action))
                 max_cache_size = 2
                 if len(prev_predictions) > max_cache_size:

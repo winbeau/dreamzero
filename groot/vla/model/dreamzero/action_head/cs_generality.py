@@ -153,9 +153,11 @@ class JumpState:
         self.keep_ratio = float(cfg.get("keep_ratio", 0.2))
         self.reweight_lam = float(cfg.get("reweight_lam", 0.0))
         self.reweight_mode = str(cfg.get("reweight_mode", "ht"))
-        if self.reweight_mode not in ("ht", "mc"):
+        if self.reweight_mode not in ("ht", "mc", "steer"):
             raise ValueError(f"cs_jump: unknown reweight_mode {self.reweight_mode!r}")
         self.mc_cap_extra = float(cfg.get("mc_cap_extra", 1.5))
+        self.steer_clamp = float(cfg.get("steer_clamp", 20.0))
+        self.camera_balanced = bool(cfg.get("camera_balanced", False))
         self.nms_decay = float(cfg.get("nms_decay", 0.5))
         self.attn_alpha = float(cfg.get("attn_alpha", 0.0))
         self.reweight_target = str(cfg.get("reweight_target", "action"))
@@ -164,6 +166,7 @@ class JumpState:
         self.score_layer = int(cfg.get("score_layer", 18))
         self.per_frame = bool(cfg.get("per_frame", True))
         self._last_bias_act_by_layer = None
+        self._last_bias_act_steer = None
         self.draft = None
         self.act = None
         self.runs: list = []
@@ -189,8 +192,9 @@ class JumpState:
             take[i] += 1
         return take
 
-    def set_dynamic_selection(self, scores: torch.Tensor, av_by_layer: dict | None = None) -> None:
-        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set HT or exact mass-conserving bias."""
+    def set_dynamic_selection(self, scores: torch.Tensor, av_by_layer: dict | None = None,
+                              av_full: dict | None = None) -> None:
+        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set HT / mc / exact FastWAM steer bias."""
         n_tok = self.n_frames * self.gh * self.gw
         per = self.gh * self.gw
         vw = self.gw // 2
@@ -228,6 +232,26 @@ class JumpState:
                                 if max(abs(jr - br), abs(jc - bc)) <= 1:
                                     rem_scores[j] *= self.nms_decay
             idx = torch.tensor(sorted(picked), dtype=torch.long)
+        elif self.camera_balanced:
+            # FastWAM DECISIONS.md exact camera-balanced selection: 50/50 agentview + wrist (per frame if per_frame)
+            frames = range(self.n_frames) if self.per_frame else [None]
+            f_base, f_rem = divmod(k, len(frames))
+            picked = []
+            for fi, f in enumerate(frames):
+                kf = f_base + (1 if fi < f_rem else 0)
+                if kf <= 0:
+                    continue
+                v_base, v_rem = divmod(kf, 2)
+                for v in (0, 1):
+                    kv = v_base + (1 if v < v_rem else 0)
+                    if kv <= 0:
+                        continue
+                    f_list = [f] if f is not None else list(range(self.n_frames))
+                    cand = [ff * per + r * self.gw + c for ff in f_list for r in range(self.gh) for c in range(v * vw, (v + 1) * vw)]
+                    cand_t = torch.tensor(cand, dtype=torch.long)
+                    top_local = torch.topk(sc[cand_t], min(kv, len(cand))).indices
+                    picked.extend(cand_t[top_local].tolist())
+            idx = torch.tensor(sorted(picked), dtype=torch.long)
         elif self.per_frame and self.n_frames > 1:
             base, rem = divmod(k, self.n_frames)
             parts = []
@@ -241,7 +265,20 @@ class JumpState:
             idx = torch.topk(sc, k).indices.sort().values.cpu()
         self.last = idx
         self._last_bias_act_by_layer = None
-        if self.reweight_mode == "mc" and self.reweight_lam != 0.0 and av_by_layer:
+        self._last_bias_act_steer = None
+        if self.reweight_mode == "steer" and self.reweight_lam != 0.0 and av_full:
+            # Exact FastWAM _steer_bias: b[l, h, a] = clip(lam * log(m_F / m_Fk), 0, steer_clamp)
+            s_map = {}
+            for l_idx, p_l in av_full.items():
+                pl = p_l.detach().float().cpu()  # [H, Q_a, N_fut]
+                m_f = pl.sum(dim=-1)
+                m_fk = pl[..., idx].sum(dim=-1)
+                raw = torch.log(m_f.clamp_min(1e-30) / m_fk.clamp_min(1e-30))
+                s_map[int(l_idx)] = (self.reweight_lam * raw).clamp(min=0.0, max=self.steer_clamp)
+            self._last_bias_act_steer = s_map
+            self._last_bias_act = None
+            self._last_bias_vid = None
+        elif self.reweight_mode == "mc" and self.reweight_lam != 0.0 and av_by_layer:
             ht = math.log(n_tok / int(idx.numel()))
             b_map = {}
             for l_idx, p_l in av_by_layer.items():
