@@ -1218,7 +1218,7 @@ class CausalWanSelfAttention(nn.Module):
                             updated_anchor_route_indices,
                             validate_indices=False,
                         )
-                if self.cs_select is not None:
+                if self.cs_select is not None and self.cs_select.get("idx") is not None:
                     x = self._cs_attention(roped_query, roped_action_query, new_k, new_v, roped_action_key, action_v,
                                            num_new_tokens)
                 elif getattr(self, "anchor_action_no_future", False):
@@ -1235,6 +1235,17 @@ class CausalWanSelfAttention(nn.Module):
                     self.action_no_future_log.append(
                         (int(updated_k.shape[1]), int(act_k.shape[1]), int(roped_action_key.shape[1])))
                 else:
+                    if (self.cs_select is not None and self.cs_select.get("record_av") is not None
+                            and len(self.cs_select["record_av"]) == 0
+                            and self.cs_layer in self.cs_select.get("layers", ())):
+                        hist_ = int(new_k.shape[1]) - num_new_tokens
+                        tpb_ = self.num_action_per_block + self.num_state_per_block
+                        n_act_q_ = max(1, (int(roped_action_query.shape[1]) // max(1, tpb_)) * self.num_action_per_block)
+                        qa_ = roped_action_query[0, :n_act_q_].transpose(0, 1).float()
+                        ka_ = torch.cat([new_k, roped_action_key], dim=1)[0].transpose(0, 1).float()
+                        lg_ = (qa_ @ ka_.transpose(-1, -2)) * (qa_.shape[-1] ** -0.5)
+                        p_ = torch.softmax(lg_, dim=-1).mean(dim=0)
+                        self.cs_select["record_av"].append(p_[:, hist_:hist_ + num_new_tokens].sum(dim=0).detach().cpu())
                     x = self.attn(
                         torch.cat([roped_query, roped_action_query], dim=1),
                         torch.cat([attention_k, roped_action_key], dim=1),

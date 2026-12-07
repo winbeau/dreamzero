@@ -1513,28 +1513,51 @@ class WANPolicyHead(ActionHead):
                     y = self.ys[:, :, self.current_start_frame : self.current_start_frame + self.num_frame_per_block]
                 else:
                     y = self.ys[:, :, -self.num_frame_per_block:]
-                predictions = self._run_diffusion_steps(
-                    noisy_input=noisy_input.transpose(1, 2),
-                    timestep=timestep,
-                    action=noisy_input_action,
-                    timestep_action=timestep_action,
-                    state=state_features,
-                    embodiment_id=embodiment_id,
-                    context=prompt_embs,
-                    seq_len=seq_len,
-                    y=y,
-                    clip_feature=self.clip_feas,
-                    kv_caches=kv_caches,
-                    crossattn_caches=crossattn_caches,
-                    kv_cache_metadata=dict(
-                        start_frame=self.current_start_frame,
-                        update_kv_cache=False,
-                    ),
+                av_buf = (
+                    [] if (jst is not None and jst.mode == "pure" and jst.select_rule == "attn" and index == jst.warmup - 1)
+                    else None
                 )
+                if av_buf is not None:
+                    self.model.set_cs_select({"idx": None, "record_av": av_buf, "layers": (jst.score_layer,)})
+                try:
+                    predictions = self._run_diffusion_steps(
+                        noisy_input=noisy_input.transpose(1, 2),
+                        timestep=timestep,
+                        action=noisy_input_action,
+                        timestep_action=timestep_action,
+                        state=state_features,
+                        embodiment_id=embodiment_id,
+                        context=prompt_embs,
+                        seq_len=seq_len,
+                        y=y,
+                        clip_feature=self.clip_feas,
+                        kv_caches=kv_caches,
+                        crossattn_caches=crossattn_caches,
+                        kv_cache_metadata=dict(
+                            start_frame=self.current_start_frame,
+                            update_kv_cache=False,
+                        ),
+                    )
+                finally:
+                    if av_buf is not None:
+                        self.model.set_cs_select(None)
                 flow_pred_cond, flow_pred_cond_action = predictions[0]
                 flow_pred_uncond, flow_pred_uncond_action = predictions[1]
 
                 flow_pred = flow_pred_uncond + self.cfg_scale * (flow_pred_cond - flow_pred_uncond)
+                if jst is not None and jst.mode == "pure" and jst.select_rule is not None and index == jst.warmup - 1:
+                    if jst.select_rule == "change":
+                        x0_tok = cs_generality.tokens(
+                            noisy_input.float() - float(sample_scheduler.sigmas[index]) * flow_pred.transpose(1, 2).float()
+                        )
+                        z0_tok = cs_generality.tokens(z0_lat)
+                        if z0_tok.shape[0] < x0_tok.shape[0]:
+                            z0_tok = z0_tok.repeat(n_fr, 1)
+                        jst.set_dynamic_selection((x0_tok - z0_tok).norm(dim=-1))
+                    elif jst.select_rule == "attn":
+                        if not av_buf:
+                            raise RuntimeError(f"cs_jump attn select_rule: layer {jst.score_layer} did not record av")
+                        jst.set_dynamic_selection(av_buf[0])
                 prev_predictions.append((current_timestep, flow_pred, flow_pred_cond_action))
                 max_cache_size = 2
                 if len(prev_predictions) > max_cache_size:

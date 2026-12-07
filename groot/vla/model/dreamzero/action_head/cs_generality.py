@@ -146,10 +146,49 @@ class JumpState:
                     raise ValueError("cs_jump last_rows: distinct near-frame tokens with one last_bias each")
                 self._last_bias = torch.tensor([bias[i] for i in order], dtype=torch.float32)
         self.record_recv = bool(cfg.get("record_recv", False))
+        # Unified domain-agnostic dynamic selection (2026-12-07): select_rule in ("change", "attn") after dense warmup
+        self.select_rule = cfg.get("select_rule")
+        if self.select_rule is not None and self.select_rule not in ("change", "attn"):
+            raise ValueError(f"cs_jump: unknown select_rule {self.select_rule!r}")
+        self.keep_ratio = float(cfg.get("keep_ratio", 0.2))
+        self.reweight_lam = float(cfg.get("reweight_lam", 0.0))
+        self.reweight_target = str(cfg.get("reweight_target", "action"))
+        if self.reweight_target not in ("action", "both"):
+            raise ValueError(f"cs_jump: unknown reweight_target {self.reweight_target!r}")
+        self.score_layer = int(cfg.get("score_layer", 18))
+        self.per_frame = bool(cfg.get("per_frame", True))
         self.draft = None
         self.act = None
         self.runs: list = []
         self.rec: dict = {}
+
+    def set_dynamic_selection(self, scores: torch.Tensor) -> None:
+        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set uniform HT bias."""
+        n_tok = self.n_frames * self.gh * self.gw
+        per = self.gh * self.gw
+        sc = scores.detach().float().reshape(-1)
+        if int(sc.numel()) != n_tok:
+            raise ValueError(f"set_dynamic_selection: got {int(sc.numel())} scores, expected {n_tok}")
+        k = max(1, min(n_tok, int(round(n_tok * self.keep_ratio))))
+        if self.per_frame and self.n_frames > 1:
+            base, rem = divmod(k, self.n_frames)
+            parts = []
+            for f in range(self.n_frames):
+                kf = base + (1 if f < rem else 0)
+                if kf > 0:
+                    local = torch.topk(sc[f * per:(f + 1) * per], kf).indices
+                    parts.append(local + f * per)
+            idx = torch.cat(parts).sort().values.cpu()
+        else:
+            idx = torch.topk(sc, k).indices.sort().values.cpu()
+        self.last = idx
+        if self.reweight_lam != 0.0:
+            b = torch.full((int(idx.numel()),), self.reweight_lam * math.log(n_tok / int(idx.numel())), dtype=torch.float32)
+            self._last_bias_act = b
+            self._last_bias_vid = b.clone() if self.reweight_target == "both" else None
+        else:
+            self._last_bias_act = None
+            self._last_bias_vid = None
 
     def bias_pair(self) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Return (bias_act [n] | None, bias_vid [n] or [n, n] | None) for GeoMass split-stream mode."""
