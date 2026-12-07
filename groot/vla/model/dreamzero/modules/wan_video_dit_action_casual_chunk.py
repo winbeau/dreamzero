@@ -1240,10 +1240,12 @@ class CausalWanSelfAttention(nn.Module):
                         want_l = self.cs_select.get("layers", "all")
                         if self.cs_layer not in rec_f and (want_l == "all" or self.cs_layer in want_l):
                             hist_ = int(new_k.shape[1]) - num_new_tokens
-                            qa_ = roped_action_query[0].transpose(0, 1).float()  # [H, Q_a, D]
+                            tpb_ = self.num_action_per_block + self.num_state_per_block
+                            n_act_q_ = max(1, (int(roped_action_query.shape[1]) // max(1, tpb_)) * self.num_action_per_block)
+                            qa_ = roped_action_query[0, :n_act_q_].transpose(0, 1).float()  # [H, A, D] (action rows only, exclude state)
                             ka_ = torch.cat([new_k, roped_action_key], dim=1)[0].transpose(0, 1).float()  # [H, K, D]
                             lg_ = (qa_ @ ka_.transpose(-1, -2)) * (qa_.shape[-1] ** -0.5)
-                            p_ = torch.softmax(lg_, dim=-1)  # [H, Q_a, K]
+                            p_ = torch.softmax(lg_, dim=-1)  # [H, A, K]
                             rec_f[self.cs_layer] = p_[..., hist_:hist_ + num_new_tokens].detach().cpu()
                     elif self.cs_select is not None and self.cs_select.get("record_av_layers") is not None:
                         rec_l = self.cs_select["record_av_layers"]
@@ -1308,20 +1310,23 @@ class CausalWanSelfAttention(nn.Module):
             ba_map = cs.get("bias_act_by_layer")
             ba_steer = cs.get("bias_act_steer")
             amask = vmask = None
+            tpb_ = self.num_action_per_block + self.num_state_per_block
+            q_act_len = int(q_act.shape[1])
+            n_act_q_ = max(1, (q_act_len // max(1, tpb_)) * self.num_action_per_block)
             if ba_steer is not None and n and self.cs_layer in ba_steer:
-                bs_t = ba_steer[self.cs_layer].to(device=q_act.device, dtype=q_act.dtype)  # [H, Q_a]
-                amask = torch.zeros((1, bs_t.shape[0], bs_t.shape[1], n_keys), device=q_act.device, dtype=q_act.dtype)
-                amask[0, :, :, hist:hist + n] = bs_t.unsqueeze(-1)
+                bs_t = ba_steer[self.cs_layer].to(device=q_act.device, dtype=q_act.dtype)  # [H, A]
+                amask = torch.zeros((1, bs_t.shape[0], q_act_len, n_keys), device=q_act.device, dtype=q_act.dtype)
+                amask[0, :, :int(bs_t.shape[1]), hist:hist + n] = bs_t.unsqueeze(-1)
             elif ba_map is not None and n and self.cs_layer in ba_map:
                 bval = float(ba_map[self.cs_layer])
                 if bval != 0.0:
-                    amask = torch.zeros((1, 1, 1, n_keys), device=q_act.device, dtype=q_act.dtype)
-                    amask[0, 0, 0, hist:hist + n] = bval
+                    amask = torch.zeros((1, 1, q_act_len, n_keys), device=q_act.device, dtype=q_act.dtype)
+                    amask[0, 0, :n_act_q_, hist:hist + n] = bval
             elif ba is not None and n:
                 ba_t = ba.to(device=q_act.device, dtype=torch.float32)
                 if bool((ba_t != 0).any()):
-                    amask = torch.zeros((1, 1, 1, n_keys), device=q_act.device, dtype=q_act.dtype)
-                    amask[0, 0, 0, hist:hist + n] = ba_t.to(q_act.dtype)
+                    amask = torch.zeros((1, 1, q_act_len, n_keys), device=q_act.device, dtype=q_act.dtype)
+                    amask[0, 0, :n_act_q_, hist:hist + n] = ba_t.to(q_act.dtype)
             if bv is not None and n:
                 bv_t = bv.to(device=q_vid.device, dtype=torch.float32)
                 if bool((bv_t != 0).any()):

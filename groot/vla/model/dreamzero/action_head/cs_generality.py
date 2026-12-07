@@ -166,7 +166,7 @@ class JumpState:
         if self.reweight_target not in ("action", "both"):
             raise ValueError(f"cs_jump: unknown reweight_target {self.reweight_target!r}")
         self.score_layer = int(cfg.get("score_layer", 18))
-        self.per_frame = bool(cfg.get("per_frame", True))
+        self.per_frame = bool(cfg.get("per_frame", False))
         self._last_bias_act_by_layer = None
         self._last_bias_act_steer = None
         self.draft = None
@@ -254,6 +254,9 @@ class JumpState:
                     top_local = torch.topk(sc[cand_t], min(kv, len(cand))).indices
                     picked.extend(cand_t[top_local].tolist())
             idx = torch.tensor(sorted(picked), dtype=torch.long)
+        elif self.near_only:
+            # Select top-k strictly from near frame [0..per) (executed horizon, without camera balance)
+            idx = torch.topk(sc[:per], min(k, per)).indices.sort().values.cpu()
         elif self.per_frame and self.n_frames > 1:
             base, rem = divmod(k, self.n_frames)
             parts = []
