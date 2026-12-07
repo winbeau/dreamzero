@@ -1235,7 +1235,19 @@ class CausalWanSelfAttention(nn.Module):
                     self.action_no_future_log.append(
                         (int(updated_k.shape[1]), int(act_k.shape[1]), int(roped_action_key.shape[1])))
                 else:
-                    if (self.cs_select is not None and self.cs_select.get("record_av") is not None
+                    if self.cs_select is not None and self.cs_select.get("record_av_layers") is not None:
+                        rec_l = self.cs_select["record_av_layers"]
+                        want_l = self.cs_select.get("layers", "all")
+                        if self.cs_layer not in rec_l and (want_l == "all" or self.cs_layer in want_l):
+                            hist_ = int(new_k.shape[1]) - num_new_tokens
+                            tpb_ = self.num_action_per_block + self.num_state_per_block
+                            n_act_q_ = max(1, (int(roped_action_query.shape[1]) // max(1, tpb_)) * self.num_action_per_block)
+                            qa_ = roped_action_query[0, :n_act_q_].transpose(0, 1).float()
+                            ka_ = torch.cat([new_k, roped_action_key], dim=1)[0].transpose(0, 1).float()
+                            lg_ = (qa_ @ ka_.transpose(-1, -2)) * (qa_.shape[-1] ** -0.5)
+                            p_ = torch.softmax(lg_, dim=-1).mean(dim=0)
+                            rec_l[self.cs_layer] = p_[:, hist_:hist_ + num_new_tokens].sum(dim=0).detach().cpu()
+                    elif (self.cs_select is not None and self.cs_select.get("record_av") is not None
                             and len(self.cs_select["record_av"]) == 0
                             and self.cs_layer in self.cs_select.get("layers", ())):
                         hist_ = int(new_k.shape[1]) - num_new_tokens
@@ -1279,12 +1291,18 @@ class CausalWanSelfAttention(nn.Module):
         n = int(idx.numel())
         keys = torch.cat([new_k[:, :hist], new_k[:, hist + idx], k_act], dim=1)
         vals = torch.cat([new_v[:, :hist], new_v[:, hist + idx], v_act], dim=1)
-        if "bias_act" in cs or "bias_vid" in cs:
-            # GeoMass (2026-12-07): independent Action 1D bias and Video 1D / 2D (noself) bias.
+        if "bias_act" in cs or "bias_vid" in cs or "bias_act_by_layer" in cs:
+            # GeoMass (2026-12-07): independent Action 1D/per-layer bias and Video 1D / 2D (noself) bias.
             n_keys = int(keys.shape[1])
             ba, bv = cs.get("bias_act"), cs.get("bias_vid")
+            ba_map = cs.get("bias_act_by_layer")
             amask = vmask = None
-            if ba is not None and n:
+            if ba_map is not None and n and self.cs_layer in ba_map:
+                bval = float(ba_map[self.cs_layer])
+                if bval != 0.0:
+                    amask = torch.zeros((1, 1, 1, n_keys), device=q_act.device, dtype=q_act.dtype)
+                    amask[0, 0, 0, hist:hist + n] = bval
+            elif ba is not None and n:
                 ba_t = ba.to(device=q_act.device, dtype=torch.float32)
                 if bool((ba_t != 0).any()):
                     amask = torch.zeros((1, 1, 1, n_keys), device=q_act.device, dtype=q_act.dtype)

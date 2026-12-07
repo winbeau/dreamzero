@@ -146,31 +146,89 @@ class JumpState:
                     raise ValueError("cs_jump last_rows: distinct near-frame tokens with one last_bias each")
                 self._last_bias = torch.tensor([bias[i] for i in order], dtype=torch.float32)
         self.record_recv = bool(cfg.get("record_recv", False))
-        # Unified domain-agnostic dynamic selection (2026-12-07): select_rule in ("change", "attn") after dense warmup
+        # Unified domain-agnostic dynamic selection (2026-12-07): select_rule in ("change", "attn", "change_plus")
         self.select_rule = cfg.get("select_rule")
-        if self.select_rule is not None and self.select_rule not in ("change", "attn"):
+        if self.select_rule is not None and self.select_rule not in ("change", "attn", "change_plus"):
             raise ValueError(f"cs_jump: unknown select_rule {self.select_rule!r}")
         self.keep_ratio = float(cfg.get("keep_ratio", 0.2))
         self.reweight_lam = float(cfg.get("reweight_lam", 0.0))
+        self.reweight_mode = str(cfg.get("reweight_mode", "ht"))
+        if self.reweight_mode not in ("ht", "mc"):
+            raise ValueError(f"cs_jump: unknown reweight_mode {self.reweight_mode!r}")
+        self.mc_cap_extra = float(cfg.get("mc_cap_extra", 1.5))
+        self.nms_decay = float(cfg.get("nms_decay", 0.5))
+        self.attn_alpha = float(cfg.get("attn_alpha", 0.0))
         self.reweight_target = str(cfg.get("reweight_target", "action"))
         if self.reweight_target not in ("action", "both"):
             raise ValueError(f"cs_jump: unknown reweight_target {self.reweight_target!r}")
         self.score_layer = int(cfg.get("score_layer", 18))
         self.per_frame = bool(cfg.get("per_frame", True))
+        self._last_bias_act_by_layer = None
         self.draft = None
         self.act = None
         self.runs: list = []
         self.rec: dict = {}
 
-    def set_dynamic_selection(self, scores: torch.Tensor) -> None:
-        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set uniform HT bias."""
+    def _allocate_quotas(self, weights: list[float], total: int, min_one: bool = False) -> list[int]:
+        n = len(weights)
+        if total <= 0 or n == 0:
+            return [0] * n
+        s = sum(max(0.0, float(w)) for w in weights)
+        ws = [1.0 / n] * n if s <= 1e-12 else [max(0.0, float(w)) / s for w in weights]
+        if min_one and total >= n:
+            take = [1] * n
+            rem = total - n
+            raw = [w * rem for w in ws]
+            add = [int(math.floor(x)) for x in raw]
+            for i in sorted(range(n), key=lambda i: (-(raw[i] - add[i]), i))[:rem - sum(add)]:
+                add[i] += 1
+            return [a + b for a, b in zip(take, add)]
+        raw = [w * total for w in ws]
+        take = [int(math.floor(x)) for x in raw]
+        for i in sorted(range(n), key=lambda i: (-(raw[i] - take[i]), i))[:total - sum(take)]:
+            take[i] += 1
+        return take
+
+    def set_dynamic_selection(self, scores: torch.Tensor, av_by_layer: dict | None = None) -> None:
+        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set HT or exact mass-conserving bias."""
         n_tok = self.n_frames * self.gh * self.gw
         per = self.gh * self.gw
-        sc = scores.detach().float().reshape(-1)
+        vw = self.gw // 2
+        sc = scores.detach().float().reshape(-1).cpu()
         if int(sc.numel()) != n_tok:
             raise ValueError(f"set_dynamic_selection: got {int(sc.numel())} scores, expected {n_tok}")
         k = max(1, min(n_tok, int(round(n_tok * self.keep_ratio))))
-        if self.per_frame and self.n_frames > 1:
+        if self.select_rule == "change_plus" and av_by_layer and self.score_layer in av_by_layer:
+            p_ref = av_by_layer[self.score_layer].detach().float().reshape(-1).cpu()
+            comb = sc * (p_ref.clamp_min(1e-8) ** self.attn_alpha) if self.attn_alpha != 0.0 else sc.clone()
+            f_weights = [float(p_ref[f * per:(f + 1) * per].sum()) for f in range(self.n_frames)]
+            f_quotas = self._allocate_quotas(f_weights, k, min_one=(k >= 4))
+            picked = []
+            for f, kf in enumerate(f_quotas):
+                if kf <= 0:
+                    continue
+                v_idx = [
+                    [f * per + r * self.gw + c for r in range(self.gh) for c in range(v * vw, (v + 1) * vw)]
+                    for v in (0, 1)
+                ]
+                v_weights = [float(p_ref[vi].sum()) for vi in v_idx]
+                v_quotas = self._allocate_quotas(v_weights, kf, min_one=(kf >= 2))
+                for vi, kv in zip(v_idx, v_quotas):
+                    if kv <= 0:
+                        continue
+                    rem_scores = {j: float(comb[j]) for j in vi}
+                    for _ in range(min(kv, len(rem_scores))):
+                        best = max(rem_scores, key=lambda j: (rem_scores[j], -j))
+                        picked.append(best)
+                        del rem_scores[best]
+                        if self.nms_decay < 1.0:
+                            br, bc = (best % per) // self.gw, (best % per) % self.gw
+                            for j in list(rem_scores):
+                                jr, jc = (j % per) // self.gw, (j % per) % self.gw
+                                if max(abs(jr - br), abs(jc - bc)) <= 1:
+                                    rem_scores[j] *= self.nms_decay
+            idx = torch.tensor(sorted(picked), dtype=torch.long)
+        elif self.per_frame and self.n_frames > 1:
             base, rem = divmod(k, self.n_frames)
             parts = []
             for f in range(self.n_frames):
@@ -182,7 +240,20 @@ class JumpState:
         else:
             idx = torch.topk(sc, k).indices.sort().values.cpu()
         self.last = idx
-        if self.reweight_lam != 0.0:
+        self._last_bias_act_by_layer = None
+        if self.reweight_mode == "mc" and self.reweight_lam != 0.0 and av_by_layer:
+            ht = math.log(n_tok / int(idx.numel()))
+            b_map = {}
+            for l_idx, p_l in av_by_layer.items():
+                pl = p_l.detach().float().reshape(-1).cpu()
+                zf = float(pl.sum())
+                zs = float(pl[idx].sum())
+                raw_b = math.log(max(zf, 1e-8) / max(zs, 1e-8))
+                b_map[int(l_idx)] = max(0.0, min(self.reweight_lam * raw_b, ht + self.mc_cap_extra))
+            self._last_bias_act_by_layer = b_map
+            self._last_bias_act = None
+            self._last_bias_vid = None
+        elif self.reweight_lam != 0.0:
             b = torch.full((int(idx.numel()),), self.reweight_lam * math.log(n_tok / int(idx.numel())), dtype=torch.float32)
             self._last_bias_act = b
             self._last_bias_vid = b.clone() if self.reweight_target == "both" else None
