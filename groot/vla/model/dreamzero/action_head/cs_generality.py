@@ -158,6 +158,8 @@ class JumpState:
         self.mc_cap_extra = float(cfg.get("mc_cap_extra", 1.5))
         self.steer_clamp = float(cfg.get("steer_clamp", 20.0))
         self.camera_balanced = bool(cfg.get("camera_balanced", False))
+        self.near_only = bool(cfg.get("near_only", False))
+        self.ht_denom = cfg.get("ht_denom")  # optional denominator for HT log(ht_denom / k); default n_tok
         self.nms_decay = float(cfg.get("nms_decay", 0.5))
         self.attn_alpha = float(cfg.get("attn_alpha", 0.0))
         self.reweight_target = str(cfg.get("reweight_target", "action"))
@@ -233,8 +235,8 @@ class JumpState:
                                     rem_scores[j] *= self.nms_decay
             idx = torch.tensor(sorted(picked), dtype=torch.long)
         elif self.camera_balanced:
-            # FastWAM DECISIONS.md exact camera-balanced selection: 50/50 agentview + wrist (per frame if per_frame)
-            frames = range(self.n_frames) if self.per_frame else [None]
+            # FastWAM DECISIONS.md exact camera-balanced selection: 50/50 agentview + wrist
+            frames = [0] if self.near_only else (list(range(self.n_frames)) if self.per_frame else [None])
             f_base, f_rem = divmod(k, len(frames))
             picked = []
             for fi, f in enumerate(frames):
@@ -291,7 +293,8 @@ class JumpState:
             self._last_bias_act = None
             self._last_bias_vid = None
         elif self.reweight_lam != 0.0:
-            b = torch.full((int(idx.numel()),), self.reweight_lam * math.log(n_tok / int(idx.numel())), dtype=torch.float32)
+            denom = float(self.ht_denom) if self.ht_denom is not None else float(n_tok)
+            b = torch.full((int(idx.numel()),), self.reweight_lam * math.log(max(denom, float(idx.numel())) / int(idx.numel())), dtype=torch.float32)
             self._last_bias_act = b
             self._last_bias_vid = b.clone() if self.reweight_target == "both" else None
         else:
