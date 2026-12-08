@@ -154,13 +154,16 @@ class JumpState:
         self.keep_ratio = float(cfg.get("keep_ratio", 0.2))
         self.reweight_lam = float(cfg.get("reweight_lam", 0.0))
         self.reweight_mode = str(cfg.get("reweight_mode", "ht"))
-        if self.reweight_mode not in ("ht", "geomass_ht", "mc", "steer"):
+        if self.reweight_mode not in ("ht", "geomass_ht", "eb_ht", "eb_ht_near", "mc", "steer"):
             raise ValueError(f"cs_jump: unknown reweight_mode {self.reweight_mode!r}")
         self.mc_cap_extra = float(cfg.get("mc_cap_extra", 1.5))
         self.steer_clamp = float(cfg.get("steer_clamp", 20.0))
         self.camera_balanced = bool(cfg.get("camera_balanced", False))
         self.near_only = bool(cfg.get("near_only", False))
-        self.far_gamma = float(cfg.get("far_gamma", 0.5))
+        self.far_gamma = float(cfg.get("far_gamma", 0.25))
+        self.wr_far_ratio = float(cfg.get("wr_far_ratio", 0.2))
+        self.wr_far_min = int(cfg.get("wr_far_min", 2))
+        self.eb_c = float(cfg.get("eb_c", 3.0))
         self.ht_denom = cfg.get("ht_denom")  # optional denominator for HT log(ht_denom / k); default n_tok
         self.nms_decay = float(cfg.get("nms_decay", 0.5))
         self.attn_alpha = float(cfg.get("attn_alpha", 0.0))
@@ -226,9 +229,87 @@ class JumpState:
             chosen_set.add(best)
         return chosen
 
+    @staticmethod
+    def _min_dcov_grid(
+        h: int,
+        w: int,
+        k: int,
+        anchors: tuple[tuple[int, int], ...] = (),
+        exclude: tuple[tuple[int, int], ...] | list[tuple[int, int]] | set[tuple[int, int]] = (),
+    ) -> list[tuple[int, int]]:
+        """Deterministic greedy minimization of average 2D coverage radius d_cov(S) on an h x w grid."""
+        if k <= 0:
+            return []
+        pts = [(r, c) for r in range(h) for c in range(w)]
+        excl = set(exclude)
+        avail_count = sum(1 for p in pts if p not in excl)
+        k = min(int(k), avail_count)
+        if k <= 0:
+            return []
+        cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+        dist = {p: {q: math.hypot(p[0] - q[0], p[1] - q[1]) for q in pts} for p in pts}
+        is_border = {p: int(p[0] == 0 or p[0] == h - 1 or p[1] == 0 or p[1] == w - 1) for p in pts}
+        c_dist = {p: (p[0] - cy) ** 2 + (p[1] - cx) ** 2 for p in pts}
+
+        chosen: list[tuple[int, int]] = []
+        chosen_set: set[tuple[int, int]] = set()
+        for a in anchors:
+            if 0 <= a[0] < h and 0 <= a[1] < w and a not in excl and a not in chosen_set:
+                chosen.append(a)
+                chosen_set.add(a)
+                if len(chosen) == k:
+                    return chosen
+
+        if chosen:
+            min_d = {u: min(dist[u][q] for q in chosen) for u in pts}
+        else:
+            min_d = {u: float("inf") for u in pts}
+
+        while len(chosen) < k:
+            pool = [p for p in pts if p not in chosen_set and p not in excl]
+            if not pool:
+                break
+            if not chosen:
+                best = min(
+                    pool,
+                    key=lambda p: (round(sum(dist[u][p] for u in pts), 10), is_border[p], c_dist[p], p[0], p[1]),
+                )
+            else:
+                best = min(
+                    pool,
+                    key=lambda p: (
+                        round(sum(min(min_d[u], dist[u][p]) for u in pts), 10),
+                        is_border[p],
+                        c_dist[p],
+                        p[0],
+                        p[1],
+                    ),
+                )
+            chosen.append(best)
+            chosen_set.add(best)
+            for u in pts:
+                d_ub = dist[u][best]
+                if d_ub < min_d[u]:
+                    min_d[u] = d_ub
+        return chosen
+
+    @classmethod
+    def _min_dcov_1sat(cls, h: int, w: int, anchors: tuple[tuple[int, int], ...] = ()) -> int:
+        pts = [(r, c) for r in range(h) for c in range(w)]
+        order = cls._min_dcov_grid(h, w, len(pts), anchors=anchors)
+        min_d = {u: float("inf") for u in pts}
+        for idx, q in enumerate(order, 1):
+            for u in pts:
+                d = math.hypot(u[0] - q[0], u[1] - q[1])
+                if d < min_d[u]:
+                    min_d[u] = d
+            if max(min_d.values()) <= 1.0 + 1e-9:
+                return idx
+        return len(pts)
+
     def set_dynamic_selection(self, scores: torch.Tensor, av_by_layer: dict | None = None,
                               av_full: dict | None = None) -> None:
-        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set HT / GeoMass-HT / mc / steer bias."""
+        """Select top-k future tokens from ``scores`` [n_frames * gh * gw] and set HT / GeoMass-EB-HT / mc / steer bias."""
         n_tok = self.n_frames * self.gh * self.gw
         per = self.gh * self.gw
         vw = self.gw // 2
@@ -238,9 +319,9 @@ class JumpState:
         k = max(1, min(n_tok, int(round(n_tok * self.keep_ratio))))
         role_meta = None
         if self.select_rule in ("role_split", "uniform_all"):
-            # GeoMass unified camera-role selection (50/50 camera budget):
-            # - 3rd-person (static): temporal-discounted foreground change (role_split) or FPS (uniform_all)
-            # - Wrist (ego-motion): deterministic max-min FPS anchored at DreamZero fingertips (4,1),(4,2) -> 46,47
+            # GeoMass v2 unified camera-role selection (50/50 camera budget):
+            # - 3rd-person (static): execution-horizon discounted foreground change (role_split) or min_dcov_grid (uniform_all)
+            # - Wrist (ego-motion): deterministic min_dcov_grid anchored at fingertips + coverage-guarded 80/20 disjoint far spill
             k_3rd = (k + 1) // 2
             k_wr = k - k_3rd
             cam_per = self.gh * vw
@@ -260,28 +341,47 @@ class JumpState:
                 top_l = torch.topk(torch.tensor(cand_sc, dtype=torch.float32), min(k_3rd, len(cand))).indices
                 idx_3rd = cand_t[top_l].tolist()
             else:
-                pts_3rd = self._fps_grid(self.gh, vw, min(k_3rd, cam_per), anchors=())
+                pts_3rd = self._min_dcov_grid(self.gh, vw, min(k_3rd, cam_per), anchors=())
                 idx_3rd = [r * self.gw + c for (r, c) in pts_3rd]
                 if k_3rd > cam_per and self.n_frames > 1:
-                    idx_3rd += [per + r * self.gw + c for (r, c) in self._fps_grid(self.gh, vw, min(k_3rd - cam_per, cam_per), anchors=())]
-            n_wr_near = min(k_wr, cam_per)
-            pts_wr = self._fps_grid(self.gh, vw, n_wr_near, anchors=tips)
-            idx_wr = [r * self.gw + (vw + c) for (r, c) in pts_wr]
+                    idx_3rd += [per + r * self.gw + c for (r, c) in self._min_dcov_grid(self.gh, vw, min(k_3rd - cam_per, cam_per), anchors=())]
+
+            n_wr_far_overflow = max(0, k_wr - cam_per)
+            spill = 0
+            if self.select_rule == "role_split" and not self.near_only and self.n_frames > 1 and self.wr_far_ratio > 0.0:
+                k_1sat = self._min_dcov_1sat(self.gh, vw, anchors=tips)
+                spill = min(max(0, k_wr - k_1sat), int(round(self.wr_far_ratio * k_wr)))
+                if spill < self.wr_far_min:
+                    spill = 0
+            n_wr_far = min(cam_per, max(n_wr_far_overflow, spill)) if self.n_frames > 1 else 0
+            n_wr_near = k_wr - n_wr_far
+
+            pts_near = self._min_dcov_grid(self.gh, vw, n_wr_near, anchors=tips)
+            idx_wr_near = [r * self.gw + (vw + c) for (r, c) in pts_near]
             tip_set = {r * self.gw + (vw + c) for (r, c) in tips[:n_wr_near]}
-            sampled_wr = {j for j in idx_wr if j not in tip_set}
-            if k_wr > cam_per and self.n_frames > 1:
-                extra_wr = [per + r * self.gw + (vw + c) for (r, c) in self._fps_grid(self.gh, vw, min(k_wr - cam_per, cam_per), anchors=tips)]
-                idx_wr += extra_wr
-                sampled_wr.update(extra_wr)
+            sampled_wr = {j for j in idx_wr_near if j not in tip_set}
+            idx_wr_far = []
+            if n_wr_far > 0 and self.n_frames > 1:
+                n_disjoint = min(n_wr_far, cam_per - len(pts_near))
+                pts_far = self._min_dcov_grid(self.gh, vw, n_disjoint, anchors=(), exclude=pts_near)
+                if n_wr_far > len(pts_far):
+                    pts_far = self._min_dcov_grid(self.gh, vw, n_wr_far, anchors=tuple(pts_far))
+                idx_wr_far = [per + r * self.gw + (vw + c) for (r, c) in pts_far]
+                sampled_wr.update(idx_wr_far)
+            idx_wr = idx_wr_near + idx_wr_far
+            all_wr = set(idx_wr)
             idx = torch.tensor(sorted(set(idx_3rd + idx_wr)), dtype=torch.long)
             n_3rd_near = sum(1 for j in idx_3rd if j < per)
             n_3rd_far = len(idx_3rd) - n_3rd_near
             role_meta = {
                 "wr_per": cam_per,
                 "n_tips": len(tip_set),
+                "n_wr_near": n_wr_near,
+                "n_wr_far": n_wr_far,
                 "n_3rd_near": n_3rd_near,
                 "n_3rd_far": n_3rd_far,
                 "sampled_wr": sampled_wr,
+                "all_wr": all_wr,
             }
         elif self.select_rule == "change_plus" and av_by_layer and self.score_layer in av_by_layer:
             p_ref = av_by_layer[self.score_layer].detach().float().reshape(-1).cpu()
@@ -374,6 +474,21 @@ class JumpState:
             self._last_bias_act_by_layer = b_map
             self._last_bias_act = None
             self._last_bias_vid = None
+        elif self.reweight_mode in ("eb_ht", "eb_ht_near") and self.reweight_lam != 0.0 and role_meta is not None:
+            # GeoMass v2 Empirical-Bayes / Laplace-smoothed unified wrist HT (Action-stream only by default):
+            # b_3rd = 0; all wrist tokens (incl. fingertip Voronoi centers) get log((P_w + c) / (k_w + c)).
+            wr_per = int(role_meta["wr_per"])
+            all_wr = role_meta["all_wr"]
+            k_w = int(role_meta["n_wr_near"]) if self.reweight_mode == "eb_ht_near" else min(len(all_wr), wr_per)
+            c_eb = float(self.eb_c)
+            lg_w = math.log((wr_per + c_eb) / float(k_w + c_eb)) if (0 < k_w < wr_per) else 0.0
+            b = torch.zeros((int(idx.numel()),), dtype=torch.float32)
+            if lg_w != 0.0:
+                for ii, jj in enumerate(idx.tolist()):
+                    if jj in all_wr:
+                        b[ii] = self.reweight_lam * lg_w
+            self._last_bias_act = b
+            self._last_bias_vid = b.clone() if self.reweight_target == "both" else None
         elif self.reweight_mode == "geomass_ht" and self.reweight_lam != 0.0 and role_meta is not None:
             # Exact §3.3.2 GeoMass analytical HT bias:
             # sampled wrist gets log(F_fut) + log(N_w_pool / n_w_sampled);
