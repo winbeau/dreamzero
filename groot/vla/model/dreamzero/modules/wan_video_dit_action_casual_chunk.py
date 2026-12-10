@@ -1258,7 +1258,7 @@ class CausalWanSelfAttention(nn.Module):
                             ka_ = torch.cat([new_k, roped_action_key], dim=1)[0].transpose(0, 1).float()
                             lg_ = (qa_ @ ka_.transpose(-1, -2)) * (qa_.shape[-1] ** -0.5)
                             p_ = torch.softmax(lg_, dim=-1).mean(dim=0)
-                            rec_l[self.cs_layer] = p_[:, hist_:hist_ + num_new_tokens].sum(dim=0).detach().cpu()
+                            rec_l[self.cs_layer] = p_[:, hist_:hist_ + num_new_tokens].mean(dim=0).detach().cpu()
                     elif (self.cs_select is not None and self.cs_select.get("record_av") is not None
                             and len(self.cs_select["record_av"]) == 0
                             and self.cs_layer in self.cs_select.get("layers", ())):
@@ -1270,6 +1270,11 @@ class CausalWanSelfAttention(nn.Module):
                         lg_ = (qa_ @ ka_.transpose(-1, -2)) * (qa_.shape[-1] ** -0.5)
                         p_ = torch.softmax(lg_, dim=-1).mean(dim=0)
                         self.cs_select["record_av"].append(p_[:, hist_:hist_ + num_new_tokens].sum(dim=0).detach().cpu())
+                    if self.cs_select is not None and self.cs_select.get("record_vkv") is not None:
+                        if roped_key.shape[1] == num_new_tokens and v.shape[1] == num_new_tokens:
+                            self.cs_select["record_vkv"].setdefault(self.cs_layer, []).append(
+                                (roped_key.detach(), v.detach())
+                            )
                     x = self.attn(
                         torch.cat([roped_query, roped_action_query], dim=1),
                         torch.cat([attention_k, roped_action_key], dim=1),
@@ -1303,9 +1308,24 @@ class CausalWanSelfAttention(nn.Module):
         n = int(idx.numel())
         keys = torch.cat([new_k[:, :hist], new_k[:, hist + idx], k_act], dim=1)
         vals = torch.cat([new_v[:, :hist], new_v[:, hist + idx], v_act], dim=1)
-        if "bias_act" in cs or "bias_vid" in cs or "bias_act_by_layer" in cs or "bias_act_steer" in cs:
-            # GeoMass / FastWAM exact steer (2026-12-07): independent Action 1D/per-layer/per-head-row bias and Video bias.
-            n_keys = int(keys.shape[1])
+        if "bias_act" in cs or "bias_vid" in cs or "bias_act_by_layer" in cs or "bias_act_steer" in cs or "vkv_drop" in cs:
+            # GeoMass / FastWAM exact steer / V-KV0: independent Action (strictly sparse) and Video (optional passive step-0 dropped K/V) streams.
+            keys_a, vals_a = keys, vals
+            n_keys_a = int(keys_a.shape[1])
+            vkv_drop = cs.get("vkv_drop")
+            if vkv_drop is not None and self.cs_layer in vkv_drop:
+                kd, vd = vkv_drop[self.cs_layer]
+                keys_v = torch.cat(
+                    [new_k[:, :hist], new_k[:, hist + idx], kd.to(device=new_k.device, dtype=new_k.dtype), k_act],
+                    dim=1,
+                )
+                vals_v = torch.cat(
+                    [new_v[:, :hist], new_v[:, hist + idx], vd.to(device=new_v.device, dtype=new_v.dtype), v_act],
+                    dim=1,
+                )
+            else:
+                keys_v, vals_v = keys_a, vals_a
+            n_keys_v = int(keys_v.shape[1])
             ba, bv = cs.get("bias_act"), cs.get("bias_vid")
             ba_map = cs.get("bias_act_by_layer")
             ba_steer = cs.get("bias_act_steer")
@@ -1315,30 +1335,33 @@ class CausalWanSelfAttention(nn.Module):
             n_act_q_ = max(1, (q_act_len // max(1, tpb_)) * self.num_action_per_block)
             if ba_steer is not None and n and self.cs_layer in ba_steer:
                 bs_t = ba_steer[self.cs_layer].to(device=q_act.device, dtype=q_act.dtype)  # [H, A]
-                amask = torch.zeros((1, bs_t.shape[0], q_act_len, n_keys), device=q_act.device, dtype=q_act.dtype)
+                amask = torch.zeros((1, bs_t.shape[0], q_act_len, n_keys_a), device=q_act.device, dtype=q_act.dtype)
                 amask[0, :, :int(bs_t.shape[1]), hist:hist + n] = bs_t.unsqueeze(-1)
             elif ba_map is not None and n and self.cs_layer in ba_map:
                 bval = float(ba_map[self.cs_layer])
                 if bval != 0.0:
-                    amask = torch.zeros((1, 1, q_act_len, n_keys), device=q_act.device, dtype=q_act.dtype)
+                    amask = torch.zeros((1, 1, q_act_len, n_keys_a), device=q_act.device, dtype=q_act.dtype)
                     amask[0, 0, :n_act_q_, hist:hist + n] = bval
             elif ba is not None and n:
                 ba_t = ba.to(device=q_act.device, dtype=torch.float32)
                 if bool((ba_t != 0).any()):
-                    amask = torch.zeros((1, 1, q_act_len, n_keys), device=q_act.device, dtype=q_act.dtype)
+                    amask = torch.zeros((1, 1, q_act_len, n_keys_a), device=q_act.device, dtype=q_act.dtype)
                     amask[0, 0, :n_act_q_, hist:hist + n] = ba_t.to(q_act.dtype)
             if bv is not None and n:
                 bv_t = bv.to(device=q_vid.device, dtype=torch.float32)
                 if bool((bv_t != 0).any()):
                     if bv_t.ndim == 2:
-                        vmask = torch.zeros((1, 1, int(q_vid.shape[1]), n_keys), device=q_vid.device, dtype=q_vid.dtype)
+                        vmask = torch.zeros((1, 1, int(q_vid.shape[1]), n_keys_v), device=q_vid.device, dtype=q_vid.dtype)
                         vmask[0, 0, idx, hist:hist + n] = bv_t.to(q_vid.dtype)
                     else:
-                        vmask = torch.zeros((1, 1, 1, n_keys), device=q_vid.device, dtype=q_vid.dtype)
+                        vmask = torch.zeros((1, 1, 1, n_keys_v), device=q_vid.device, dtype=q_vid.dtype)
                         vmask[0, 0, 0, hist:hist + n] = bv_t.to(q_vid.dtype)
-            kv_k, kv_v = keys.transpose(1, 2), vals.transpose(1, 2)
-            out_v = torch.nn.functional.scaled_dot_product_attention(q_vid.transpose(1, 2), kv_k, kv_v, attn_mask=vmask)
-            out_a = torch.nn.functional.scaled_dot_product_attention(q_act.transpose(1, 2), kv_k, kv_v, attn_mask=amask)
+            out_v = torch.nn.functional.scaled_dot_product_attention(
+                q_vid.transpose(1, 2), keys_v.transpose(1, 2), vals_v.transpose(1, 2), attn_mask=vmask
+            )
+            out_a = torch.nn.functional.scaled_dot_product_attention(
+                q_act.transpose(1, 2), keys_a.transpose(1, 2), vals_a.transpose(1, 2), attn_mask=amask
+            )
             return torch.cat([out_v, out_a], dim=2).transpose(1, 2)
         q = torch.cat([q_vid, q_act], dim=1)
         mask = torch.zeros(int(keys.shape[1]), device=q.device, dtype=torch.float32)

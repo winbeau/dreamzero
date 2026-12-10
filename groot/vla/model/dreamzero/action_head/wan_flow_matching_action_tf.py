@@ -1390,6 +1390,11 @@ class WANPolicyHead(ActionHead):
         n_fr, cs_gh, cs_gw = int(noise_obs.shape[1]), int(noise_obs.shape[3]) // 2, int(noise_obs.shape[4]) // 2
         z0_lat = image[:, -1:]
         jst = cs_generality.JumpState(cs_jump_cfg, n_fr, cs_gh, cs_gw) if cs_jump_cfg is not None else None
+        if jst is not None:
+            import hashlib as _hl
+            _sig = noise_obs.detach().float().cpu()[:1, :1, :1, :4, :4].numpy().tobytes()
+            _dig = _hl.sha256(f"{int(cs_jump_cfg.get('seed', 1234))}|{int(self.current_start_frame)}|".encode() + _sig).digest()
+            jst.call_seed = int.from_bytes(_dig[:4], "little") & 0x7FFFFFFF
         x0_last = cs_gen_cfg is not None and bool(cs_gen_cfg.get("x0_last"))  # dz-cause: only the last step's clean estimate is logged
         gen_rec = [] if cs_gen_cfg is not None and not x0_last else None
         x0_rec: dict = {}
@@ -1406,6 +1411,13 @@ class WANPolicyHead(ActionHead):
                 cs = None
                 if isinstance(sel, dict):
                     cs = {**sel, "grid": (cs_gh * cs_gw, cs_gw, cs_gw // 2)}
+                    if "vkv_drop_by_pass" in cs:
+                        by_pass = cs.pop("vkv_drop_by_pass")
+                        cs["vkv_drop"] = by_pass[pi] if (by_pass is not None and pi < len(by_pass)) else None
+                    if pi > 0 and cs.get("cond_only_bias_act", False):
+                        cs["bias_act"] = None
+                        cs["bias_act_by_layer"] = None
+                        cs["bias_act_steer"] = None
                 elif sel is not None:
                     cs = {"idx": sel[0], "bias": sel[1], "record": sel[2] if pi == 0 else None, "layers": sel[3] if len(sel) > 3 else (),
                           "grid": (cs_gh * cs_gw, cs_gw, cs_gw // 2), "recv": bool(sel[4]) if len(sel) > 4 and pi == 0 else False}
@@ -1421,6 +1433,7 @@ class WANPolicyHead(ActionHead):
             fv = preds[0][0] if len(preds) == 1 else preds[1][0] + self.cfg_scale * (preds[0][0] - preds[1][0])
             return fv.transpose(1, 2), preds[0][1]
 
+        vkv_drop_by_pass: list[dict[int, tuple[torch.Tensor, torch.Tensor]]] | None = None
         prev_predictions = [] 
         self.skip_countdown = 0
         dit_compute_steps = 0
@@ -1497,6 +1510,9 @@ class WANPolicyHead(ActionHead):
                     cs_dict["bias_act_by_layer"] = jst._last_bias_act_by_layer
                 if jst._last_bias_act_steer is not None:
                     cs_dict["bias_act_steer"] = jst._last_bias_act_steer
+                if jst.video_full_kv:
+                    cs_dict["vkv_drop_by_pass"] = vkv_drop_by_pass
+                    cs_dict["cond_only_bias_act"] = True
                 fv_m, act_p = cs_run(noisy_input, noisy_input_action, timestep, timestep_action, cs_dict)
                 jst.runs.append([int(index), int(jst.last.numel())])
                 if prev_predictions:
@@ -1523,15 +1539,27 @@ class WANPolicyHead(ActionHead):
                 )
                 need_av = (
                     jst is not None and jst.mode == "pure" and index == jst.warmup - 1
-                    and (jst.select_rule in ("attn", "change_plus") or (jst.reweight_mode == "mc" and jst.reweight_lam != 0.0))
+                    and (jst.select_rule in ("attn", "change_plus") or (jst.reweight_mode in ("mc", "csmc", "csmc10", "cf_csmc", "ea_csmc", "zsig_ea", "zsig2_ea", "sig_ea", "ezsig2_ea", "ezsig1_ea") and jst.reweight_lam != 0.0))
+                )
+                need_vkv = (
+                    jst is not None and jst.mode == "pure" and index == jst.warmup - 1
+                    and jst.video_full_kv
                 )
                 av_full = {} if need_steer else None
                 av_layers = {} if (need_av and not need_steer) else None
+                vkv_raw = {} if need_vkv else None
+                cs_warm = None
                 if av_full is not None:
-                    self.model.set_cs_select({"idx": None, "record_av_full": av_full, "layers": "all"})
+                    cs_warm = {"idx": None, "record_av_full": av_full, "layers": "all"}
                 elif av_layers is not None:
-                    want_layers = "all" if (jst.reweight_mode == "mc" and jst.reweight_lam != 0.0) else (jst.score_layer,)
-                    self.model.set_cs_select({"idx": None, "record_av_layers": av_layers, "layers": want_layers})
+                    want_layers = "all" if ((jst.reweight_mode in ("mc", "csmc", "csmc10", "cf_csmc", "ea_csmc", "zsig_ea", "zsig2_ea", "sig_ea", "ezsig2_ea", "ezsig1_ea") and jst.reweight_lam != 0.0) or jst.score_layer < 0) else (jst.score_layer,)
+                    cs_warm = {"idx": None, "record_av_layers": av_layers, "layers": want_layers}
+                if vkv_raw is not None:
+                    if cs_warm is None:
+                        cs_warm = {"idx": None}
+                    cs_warm["record_vkv"] = vkv_raw
+                if cs_warm is not None:
+                    self.model.set_cs_select(cs_warm)
                 try:
                     predictions = self._run_diffusion_steps(
                         noisy_input=noisy_input.transpose(1, 2),
@@ -1552,7 +1580,7 @@ class WANPolicyHead(ActionHead):
                         ),
                     )
                 finally:
-                    if av_full is not None or av_layers is not None:
+                    if cs_warm is not None:
                         self.model.set_cs_select(None)
                 flow_pred_cond, flow_pred_cond_action = predictions[0]
                 flow_pred_uncond, flow_pred_uncond_action = predictions[1]
@@ -1569,10 +1597,35 @@ class WANPolicyHead(ActionHead):
                         if z0_tok.shape[0] < x0_tok.shape[0]:
                             z0_tok = z0_tok.repeat(n_fr, 1)
                         jst.set_dynamic_selection((x0_tok - z0_tok).norm(dim=-1), av_by_layer=av_layers, av_full=av_full)
+                    elif jst.select_rule == "random":
+                        jst.set_dynamic_selection(torch.zeros(n_fr * cs_gh * cs_gw, dtype=torch.float32), av_by_layer=av_layers, av_full=av_full)
                     elif jst.select_rule == "attn":
-                        if not av_layers or jst.score_layer not in av_layers:
-                            raise RuntimeError(f"cs_jump attn select_rule: layer {jst.score_layer} did not record av")
-                        jst.set_dynamic_selection(av_layers[jst.score_layer], av_by_layer=av_layers, av_full=av_full)
+                        if not av_layers:
+                            raise RuntimeError("cs_jump attn select_rule: no layers recorded av")
+                        if jst.score_layer < 0:
+                            av_score = torch.stack([v.detach().float() for v in av_layers.values()], dim=0).mean(dim=0)
+                        else:
+                            if jst.score_layer not in av_layers:
+                                raise RuntimeError(f"cs_jump attn select_rule: layer {jst.score_layer} did not record av")
+                            av_score = av_layers[jst.score_layer]
+                        jst.set_dynamic_selection(av_score, av_by_layer=av_layers, av_full=av_full)
+                if vkv_raw is not None:
+                    kept_set = set(jst.last.tolist())
+                    drop_list = [j for j in range(n_fr * cs_gh * cs_gw) if j not in kept_set]
+                    if drop_list and vkv_raw:
+                        dev_vkv = next(iter(vkv_raw.values()))[0][0].device
+                        drop_idx = torch.tensor(drop_list, dtype=torch.long, device=dev_vkv)
+                        vkv_drop_by_pass = [
+                            {
+                                l_i: (kv_list[pi][0][:, drop_idx].contiguous(), kv_list[pi][1][:, drop_idx].contiguous())
+                                for l_i, kv_list in vkv_raw.items()
+                                if pi < len(kv_list)
+                            }
+                            for pi in range(len(prompt_embs))
+                        ]
+                    else:
+                        vkv_drop_by_pass = None
+                    vkv_raw.clear()
                 prev_predictions.append((current_timestep, flow_pred, flow_pred_cond_action))
                 max_cache_size = 2
                 if len(prev_predictions) > max_cache_size:
